@@ -1,8 +1,8 @@
 """
 Pulls 15-minute USGS stage (00065) and discharge (00060) data via the
 USGS Water Data OGC API for Northern AZ proof-of-concept basins, detects
-notable stream rises, and writes a lightweight event catalog to
-docs/data/usgs_events.json for GitHub Pages.
+notable stream rises (>= 2.0 ft), and writes a lightweight event catalog
+to docs/data/usgs_events.json for GitHub Pages.
 """
 
 from __future__ import annotations
@@ -18,16 +18,15 @@ from pathlib import Path
 
 # --- Configuration -----------------------------------------------------------
 
-# Start with one monsoon season to test quickly (~10-20 seconds).
-# Once verified, expand START_DATE to "2020-10-01" to match the AWS MRMS archive.
-START_DATE = "2024-06-01"
-END_DATE = "2024-10-01"
+START_DATE = "2020-10-01"
+END_DATE = "2026-10-01"
 
-# Event detection thresholds (tune per basin later if needed)
-MIN_STAGE_RISE_FT = 0.75   # Minimum rise above 6-hr pre-storm baseline to flag
-BASELINE_LOOKBACK_HRS = 6  # Hours before rise to establish pre-storm baseflow
-MERGE_WINDOW_HRS = 18      # Merge separate pulses within this window into 1 event
-POST_PEAK_WINDOW_HRS = 24  # Hours of hydrograph to keep after the peak
+# Event detection thresholds
+MIN_STAGE_RISE_FT = 2.0      # Minimum rise above pre-storm baseline to flag
+BASELINE_LOOKBACK_HRS = 12   # Lookback window (catches both monsoon & multi-day rises)
+BASEFLOW_TOLERANCE_FT = 0.10 # Anchor base_time to latest point within this margin of low
+MERGE_WINDOW_HRS = 18        # Merge separate pulses within this window into 1 event
+POST_PEAK_WINDOW_HRS = 24    # Hours of hydrograph to keep after the peak
 
 BASINS = [
     {
@@ -48,13 +47,33 @@ BASINS = [
 ]
 
 OGC_BASE_URL = "https://api.waterdata.usgs.gov/ogcapi/v1/collections/continuous/items"
-OUTPUT_PATH = Path(__file__).resolve().parents[2] / "docs" / "data" / "usgs_events.json"
 
-# Optional: set USGS_API_KEY in your environment if you pull many years at once
+# Optional: set USGS_API_KEY in your environment for higher rate limits
 API_KEY = os.environ.get("USGS_API_KEY", "").strip()
 
 
-# --- Helpers -----------------------------------------------------------------
+# --- Workspace & Path Helpers ------------------------------------------------
+
+def resolve_repo_root() -> Path:
+    """Find the active 'flood-analogs' project folder."""
+    script_path = Path(__file__).resolve()
+    for candidate in [script_path.parent, *script_path.parents]:
+        if candidate.name == "flood-analogs":
+            return candidate
+
+    cwd = Path.cwd().resolve()
+    for candidate in [cwd, *cwd.parents]:
+        if candidate.name == "flood-analogs":
+            return candidate
+
+    return cwd
+
+
+REPO_ROOT = resolve_repo_root()
+OUTPUT_PATH = REPO_ROOT / "docs" / "data" / "usgs_events.json"
+
+
+# --- Date & API Helpers ------------------------------------------------------
 
 def parse_iso(ts: str) -> datetime:
     """Parse RFC 3339 / ISO-8601 timestamps into UTC-aware datetimes."""
@@ -70,68 +89,108 @@ def classify_season(dt: datetime) -> str:
     return "monsoon" if dt.month in (6, 7, 8, 9) else "cool_season"
 
 
+def build_yearly_chunks(start_date: str, end_date: str) -> list[tuple[str, str]]:
+    """Split a multi-year range into ~1-year chunks for reliable API pulls."""
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end_dt = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+    chunks: list[tuple[str, str]] = []
+    curr = start_dt
+    while curr < end_dt:
+        nxt = min(curr + timedelta(days=365), end_dt)
+        chunks.append((curr.strftime("%Y-%m-%d"), nxt.strftime("%Y-%m-%d")))
+        curr = nxt
+    return chunks
+
+
+def fetch_json_with_retry(url: str, headers: dict[str, str], max_retries: int = 3) -> dict | None:
+    """Fetch JSON with backoff for transient rate limits (429) or server errors."""
+    for attempt in range(1, max_retries + 1):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                wait_sec = 2 * attempt
+                print(f"    [RETRY {attempt}/{max_retries}] HTTP {exc.code}, waiting {wait_sec}s...")
+                time.sleep(wait_sec)
+                continue
+            print(f"    [WARN] HTTP {exc.code}: {exc.reason}")
+            return None
+        except urllib.error.URLError as exc:
+            if attempt < max_retries:
+                wait_sec = 2 * attempt
+                print(f"    [RETRY {attempt}/{max_retries}] Network error, waiting {wait_sec}s...")
+                time.sleep(wait_sec)
+                continue
+            print(f"    [WARN] Network error: {exc.reason}")
+            return None
+    return None
+
+
 def fetch_ogc_series(site_id: str, param_code: str, start_date: str, end_date: str) -> list[tuple[datetime, float]]:
-    """Fetch 15-minute observations from the USGS OGC API with pagination."""
-    params = {
-        "monitoring_location_id": site_id,
-        "parameter_code": param_code,
-        "time": f"{start_date}T00:00:00Z/{end_date}T23:59:59Z",
-        "limit": "10000",
-        "f": "json",
-    }
-    url = f"{OGC_BASE_URL}?{urllib.parse.urlencode(params)}"
-    headers = {"User-Agent": "flood-analogs-prototype/0.1"}
+    """Fetch 15-minute observations across yearly chunks with pagination."""
+    headers = {"User-Agent": "flood-analogs-prototype/0.2"}
     if API_KEY:
         headers["X-Api-Key"] = API_KEY
 
-    records: list[tuple[datetime, float]] = []
-    page = 1
+    # Use a dict keyed by timestamp to deduplicate chunk boundaries
+    records_by_time: dict[datetime, float] = {}
+    chunks = build_yearly_chunks(start_date, end_date)
 
-    while url:
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            print(f"  [WARN] HTTP {exc.code} fetching {site_id} ({param_code}) page {page}: {exc.reason}")
-            break
-        except urllib.error.URLError as exc:
-            print(f"  [WARN] Network error fetching {site_id} ({param_code}): {exc.reason}")
-            break
+    for chunk_start, chunk_end in chunks:
+        params = {
+            "monitoring_location_id": site_id,
+            "parameter_code": param_code,
+            "time": f"{chunk_start}T00:00:00Z/{chunk_end}T23:59:59Z",
+            "limit": "10000",
+            "f": "json",
+        }
+        url: str | None = f"{OGC_BASE_URL}?{urllib.parse.urlencode(params)}"
+        chunk_count = 0
 
-        for feat in payload.get("features", []):
-            props = feat.get("properties", {})
-            ts = props.get("time")
-            val = props.get("value")
-            if ts is None or val is None:
-                continue
-            try:
-                records.append((parse_iso(ts), float(val)))
-            except (ValueError, TypeError):
-                continue
-
-        # Follow OGC pagination link if more than 10,000 points exist
-        next_url = None
-        for link in payload.get("links", []):
-            if link.get("rel") == "next" and link.get("href"):
-                next_url = link["href"]
+        while url:
+            payload = fetch_json_with_retry(url, headers)
+            if payload is None:
                 break
 
-        url = next_url
-        page += 1
-        if url:
-            time.sleep(0.3)  # Polite pause between pages
+            for feat in payload.get("features", []):
+                props = feat.get("properties", {})
+                ts = props.get("time")
+                val = props.get("value")
+                if ts is None or val is None:
+                    continue
+                try:
+                    records_by_time[parse_iso(ts)] = float(val)
+                    chunk_count += 1
+                except (ValueError, TypeError):
+                    continue
 
-    records.sort(key=lambda item: item[0])
-    return records
+            next_url = None
+            for link in payload.get("links", []):
+                if link.get("rel") == "next" and link.get("href"):
+                    next_url = link["href"]
+                    break
 
+            url = next_url
+            if url:
+                time.sleep(0.25)
+
+        print(f"    [{param_code}] {chunk_start} -> {chunk_end}: {chunk_count} pts")
+        time.sleep(0.2)
+
+    return sorted(records_by_time.items(), key=lambda item: item[0])
+
+
+# --- Event Detection ---------------------------------------------------------
 
 def detect_events(
     basin: dict,
     stage_series: list[tuple[datetime, float]],
     cfs_series: list[tuple[datetime, float]],
 ) -> list[dict]:
-    """Identify distinct stream rises above a rolling pre-storm baseline."""
+    """Identify distinct stream rises >= MIN_STAGE_RISE_FT above pre-storm baseflow."""
     if not stage_series:
         return []
 
@@ -139,7 +198,7 @@ def detect_events(
     lookback = timedelta(hours=BASELINE_LOOKBACK_HRS)
     merge_gap = timedelta(hours=MERGE_WINDOW_HRS)
 
-    # 1. Flag every timestamp where stage exceeds the rolling 6-hr minimum by threshold
+    # 1. Flag every timestamp where stage exceeds the rolling lookback minimum by threshold
     triggered_indices: list[int] = []
     left = 0
     for i, (t_i, stage_i) in enumerate(stage_series):
@@ -170,12 +229,18 @@ def detect_events(
         onset_time = stage_series[onset_idx][0]
         end_trigger_time = stage_series[end_trigger_idx][0]
 
-        # Pre-storm baseline (lowest stage in the 6 hours before onset)
+        # Pre-storm baseline (strictly before onset_time)
         pre_window = [
             (t, v) for t, v in stage_series
-            if (onset_time - lookback) <= t <= onset_time
+            if (onset_time - lookback) <= t < onset_time
         ]
-        base_time, base_stage = min(pre_window, key=lambda x: x[1])
+        if not pre_window:
+            continue
+
+        base_stage = min(v for _, v in pre_window)
+        # Tie-breaker fix: anchor base_time to the LATEST observation still near baseflow
+        near_base = [(t, v) for t, v in pre_window if v <= base_stage + BASEFLOW_TOLERANCE_FT]
+        base_time = near_base[-1][0]
 
         # Peak stage within cluster (plus 6-hr buffer in case crest arrives slightly later)
         peak_search_end = end_trigger_time + timedelta(hours=6)
@@ -190,7 +255,7 @@ def detect_events(
             continue
 
         # Build compact hydrograph slice: [timestamp, stage_ft, discharge_cfs]
-        hydro_start = onset_time - lookback
+        hydro_start = base_time - timedelta(hours=6)
         hydro_end = peak_time + timedelta(hours=POST_PEAK_WINDOW_HRS)
         hydrograph = []
         peak_cfs = None
@@ -198,7 +263,11 @@ def detect_events(
             if hydro_start <= t <= hydro_end:
                 ts_str = fmt_iso(t)
                 cfs_val = cfs_lookup.get(ts_str)
-                hydrograph.append([ts_str, round(stg, 2), round(cfs_val, 1) if cfs_val is not None else None])
+                hydrograph.append([
+                    ts_str,
+                    round(stg, 2),
+                    round(cfs_val, 1) if cfs_val is not None else None,
+                ])
                 if cfs_val is not None and (peak_cfs is None or cfs_val > peak_cfs):
                     peak_cfs = cfs_val
 
@@ -221,7 +290,7 @@ def detect_events(
             "base_cfs": round(base_cfs, 1) if base_cfs is not None else None,
             "peak_cfs": round(peak_cfs, 1) if peak_cfs is not None else None,
             "time_to_peak_hours": time_to_peak_hrs,
-            # Modular slots: MRMS will populate first; KFSX dual-pol plugs in later
+            # Modular slots: MRMS populates first; KFSX dual-pol plugs in later
             "qpe_features": {
                 "mrms": None,
                 "kfsx_l3": None,
@@ -233,16 +302,19 @@ def detect_events(
 
 
 def main() -> None:
+    print(f"Repository root: {REPO_ROOT}")
+    print(f"Output file:     {OUTPUT_PATH}\n")
+
     all_events: list[dict] = []
 
     for basin in BASINS:
-        print(f"Fetching {basin['name']} ({basin['site_id']}) from {START_DATE} to {END_DATE}...")
+        print(f"Fetching {basin['name']} ({basin['site_id']}) [{START_DATE} to {END_DATE}]...")
         stage_data = fetch_ogc_series(basin["site_id"], "00065", START_DATE, END_DATE)
         cfs_data = fetch_ogc_series(basin["site_id"], "00060", START_DATE, END_DATE)
-        print(f"  Retrieved {len(stage_data)} stage points and {len(cfs_data)} discharge points.")
+        print(f"  Total unique points -> stage: {len(stage_data)}, discharge: {len(cfs_data)}")
 
         basin_events = detect_events(basin, stage_data, cfs_data)
-        print(f"  Detected {len(basin_events)} rise events (>= {MIN_STAGE_RISE_FT} ft).")
+        print(f"  Detected {len(basin_events)} rise events (>= {MIN_STAGE_RISE_FT} ft).\n")
         all_events.extend(basin_events)
 
     all_events.sort(key=lambda e: e["peak_time"], reverse=True)
@@ -254,6 +326,7 @@ def main() -> None:
         "thresholds": {
             "min_stage_rise_ft": MIN_STAGE_RISE_FT,
             "baseline_lookback_hrs": BASELINE_LOOKBACK_HRS,
+            "baseflow_tolerance_ft": BASEFLOW_TOLERANCE_FT,
             "merge_window_hrs": MERGE_WINDOW_HRS,
         },
         "basins": BASINS,
@@ -264,7 +337,7 @@ def main() -> None:
     with OUTPUT_PATH.open("w", encoding="utf-8") as f:
         json.dump(catalog, f, indent=2)
 
-    print(f"\nSaved {len(all_events)} total events to {OUTPUT_PATH}")
+    print(f"Saved {len(all_events)} total events to {OUTPUT_PATH}")
 
 
 if __name__ == "__main__":

@@ -229,4 +229,4 @@ data_raw/
 *.tar.gz
 *.nc
 
-.gitkeep
+logs/

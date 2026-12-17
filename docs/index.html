@@ -4,10 +4,152 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Northern AZ Flash Flood Analog Tool</title>
+  <link rel="stylesheet" href="css/styles.css" />
+  <!-- Chart.js + date-fns time adapter (no build step required for GitHub Pages) -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js" defer></script>
+  <script src="js/app.js" defer></script>
 </head>
 <body>
-  <h1>Northern AZ Flash Flood Analog Tool (Prototype)</h1>
-  <p>Proof-of-concept basins: Oak Creek near Cornville, Wet Beaver Creek near Rimrock, and Cibecue Creek near Chrysotile.</p>
-  <p>Status: Repository initialized. Data pipeline in progress.</p>
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1>Northern AZ Flash Flood Analog Tool</h1>
+      <span class="subtitle">FGZ CWA Prototype &bull; USGS Hydrographs + QPE Analog Framework</span>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="control-group">
+        <label for="qpeSourceSelect">QPE Source</label>
+        <select id="qpeSourceSelect" title="Switch radar QPE dataset (isolated analog pools)">
+          <option value="mrms" selected>MRMS RadarOnly (Next Phase)</option>
+          <option value="kfsx_l3">KFSX Dual-Pol L3 (Future)</option>
+        </select>
+      </div>
+
+      <div class="control-group">
+        <label for="tzSelect">Time Zone</label>
+        <select id="tzSelect">
+          <option value="MST" selected>AZ Time (MST / UTC-7)</option>
+          <option value="UTC">UTC</option>
+        </select>
+      </div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Sidebar: Filters & Event Catalog -->
+    <aside class="sidebar">
+      <section class="filters">
+        <div class="filter-row">
+          <label for="basinFilter">Basin</label>
+          <select id="basinFilter">
+            <option value="all">All 3 Basins</option>
+          </select>
+        </div>
+
+        <div class="filter-row two-col">
+          <div>
+            <label for="seasonFilter">Season</label>
+            <select id="seasonFilter">
+              <option value="all">All Seasons</option>
+              <option value="monsoon">Monsoon (Jun–Sep)</option>
+              <option value="cool_season">Cool Season (Oct–May)</option>
+            </select>
+          </div>
+          <div>
+            <label for="sortSelect">Sort By</label>
+            <select id="sortSelect">
+              <option value="date_desc">Newest First</option>
+              <option value="cfs_desc">Peak Discharge (cfs)</option>
+              <option value="rise_desc">Stage Rise (ft)</option>
+              <option value="ttp_asc">Fastest Rise (hrs)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="catalog-meta" id="catalogMeta">Loading catalog...</div>
+      </section>
+
+      <div class="event-list" id="eventList">
+        <!-- Populated by js/app.js -->
+      </div>
+    </aside>
+
+    <!-- Right Workspace: Event Details, Hydrograph & Analog Overlay -->
+    <section class="workspace">
+      <div id="emptyState" class="empty-state">
+        Select an event from the list to inspect its hydrograph.
+      </div>
+
+      <div id="eventDetail" class="event-detail hidden">
+        <div class="detail-header">
+          <div>
+            <h2 id="detailTitle">—</h2>
+            <p id="detailSub" class="detail-sub">—</p>
+          </div>
+          <div class="badge-row" id="detailBadges"></div>
+        </div>
+
+        <!-- KPI Summary Cards -->
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Peak Discharge</span>
+            <span class="kpi-value accent-blue" id="kpiPeakCfs">—</span>
+            <span class="kpi-sub" id="kpiBaseCfs">Base: —</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Stage Rise</span>
+            <span class="kpi-value accent-teal" id="kpiStageRise">—</span>
+            <span class="kpi-sub" id="kpiStageRange">—</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Time to Peak</span>
+            <span class="kpi-value" id="kpiTimeToPeak">—</span>
+            <span class="kpi-sub" id="kpiPeakTime">—</span>
+          </div>
+          <div class="kpi-card qpe-card">
+            <span class="kpi-label" id="kpiQpeLabel">MRMS QPE</span>
+            <span class="kpi-value accent-amber" id="kpiQpeVal">Pending</span>
+            <span class="kpi-sub" id="kpiQpeSub">Awaiting radar ingest</span>
+          </div>
+        </div>
+
+        <!-- Chart Controls & Manual Analog Comparison -->
+        <div class="chart-toolbar">
+          <div class="series-toggles">
+            <label class="toggle-chip">
+              <input type="checkbox" id="toggleCfs" checked />
+              <span>Discharge (cfs)</span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" id="toggleStage" checked />
+              <span>Stage (ft)</span>
+            </label>
+          </div>
+
+          <div class="compare-box">
+            <label for="compareSelect">Overlay Analog (Same Basin):</label>
+            <select id="compareSelect">
+              <option value="">None (Single Event)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Hydrograph Canvas -->
+        <div class="chart-container">
+          <canvas id="hydroChart"></canvas>
+        </div>
+
+        <!-- Future Analog Comparison / Metadata Strip -->
+        <div class="info-strip" id="infoStrip">
+          <div id="compareNote" class="compare-note hidden"></div>
+          <div class="roadmap-note">
+            <strong>Next Phase:</strong> Once MRMS QPE is ingested into <code>qpe_features.mrms</code>,
+            this panel will automatically rank the top historical rainfall analogs for any selected or live storm.
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
 </body>
 </html>
