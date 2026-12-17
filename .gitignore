@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Raw meteorological and hydrological downloads
+data_raw/
+*.grib2
+*.idx
+*.tar.gz
+*.nc
+
+.gitkeep
