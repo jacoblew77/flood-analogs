@@ -37,7 +37,7 @@ from shapely.ops import transform as shapely_transform
 
 # Start with 5 events to verify speed & output (~30-60s).
 # Once verified in logs/latest_run.log, change to None to process all 61 events.
-MAX_EVENTS: int | None = 5
+MAX_EVENTS: int | None = None
 
 # Storm rainfall lookback bounds (captures both fast monsoon & multi-day storms)
 MIN_LOOKBACK_HRS = 24
